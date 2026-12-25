@@ -13,11 +13,13 @@ Lattice.exe  —— 一键把窗口摆成预设布局（纯 ctypes，零第三�
 
 热键（常驻时生效）：Ctrl+Alt+Shift+1..9 切换方案，Ctrl+Alt+Shift+Q 退出常驻
 托盘（常驻时生效）：左键单击 = 切到下一套方案（循环），右键 = 方案清单 / 配置 / 退出
+位置记忆（常驻时生效）：被摆过的窗口重新打开 / 从托盘唤起时（例如微信），若程序把自己
+      居中了，自动摆回上次 Lattice 摆好的位置（记录在 lattice.positions.json）
 
 原理：读系统工作区（自动避开任务栏/顶栏/dock），按百分比算目标矩形，
       还原最大化窗口后用 SetWindowPos 摆位。全程单进程 DPI 感知，多屏按监视器算。
 """
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 import ctypes
 import ctypes.wintypes as wt
 import json
@@ -1002,6 +1004,7 @@ def apply_profile(prof, verbose=True, dry=False):
     _restack(hits, rects)
     time.sleep(0.3)
     _restack(hits, rects)   # Chrome 收到移动消息后异步跳到前面，得再压一次
+    _pos_remember(hits)     # 记住每个窗口的最终外框，重开时摆回这个位置
 
     for idx, (z, hit) in enumerate(zip(zones, hits), 1):
         if not hit:
@@ -1037,6 +1040,187 @@ def capture():
         })
     zones.sort(key=lambda z: (z["rect"][0] > 1, z["rect"][1]))
     return zones
+
+
+# ---------- 位置记忆：重新打开的窗口回到上次摆好的位置 ----------
+# 微信这类程序关闭到托盘后窗口被隐藏，用程序自己的热键重新唤起时它会把自己
+# 居中摆放，之前 Lattice 摆好的位置就丢了。做法：
+#   · 每次 apply_profile 摆完，把每个真正摆到的窗口的最终外框矩形记下来，
+#     落盘到 lattice.positions.json（重启常驻也还在）；
+#   · 常驻循环里盯着这些窗口：一旦发现它从"不可见 / 最小化"变回可见，就在
+#     2 秒窗口期内盯住它，位置偏离记忆值（被程序居中了）就 SetWindowPos 摆回去；
+#   · 只在刚重新出现的窗口期内纠偏，用户平时手动拖动不会被拽回去。
+# 键用 (exe, 类名) 而不是 hwnd：程序完全退出重开后 hwnd 会变，exe+类名不变。
+_POS_FILE = "lattice.positions.json"
+_POS_TTL = 7 * 86400      # 超过 7 天没再摆过就作废（显示器/布局早变了，别再乱吸）
+_POS_ARM = 2.0            # 重新出现后盯多久（秒）
+_POS_TOL = 3              # 与记忆位置相差多少像素以内算"没动"
+_POS = {}                 # (exe小写, 类名) -> 记录
+_POS_STATE = {"suppress_until": 0.0, "loaded": False, "mtime": 0.0, "next_stat": 0.0}
+
+
+def _rect4(hwnd):
+    """窗口外框 (左, 上, 右, 下)，取不到返回 None。"""
+    try:
+        r = RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(r)):
+            return None
+        if r.right <= r.left or r.bottom <= r.top:
+            return None
+        return (r.left, r.top, r.right, r.bottom)
+    except Exception:
+        return None
+
+
+def _pos_path():
+    return os.path.join(app_dir(), _POS_FILE)
+
+
+def _pos_load(force=False):
+    """读磁盘上的位置记忆；文件没变过就跳过（常驻期间别的实例摆位会写它）。"""
+    try:
+        p = _pos_path()
+        try:
+            mt = os.path.getmtime(p)
+        except OSError:
+            mt = 0.0
+        if not force and (_POS_STATE["loaded"] and mt == _POS_STATE["mtime"]):
+            return
+        _POS_STATE["loaded"] = True
+        _POS_STATE["mtime"] = mt
+        if not mt:
+            return
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        now = time.time()
+        for it in data.get("items", []):
+            exe = (it.get("exe") or "").lower()
+            rect = it.get("rect") or []
+            ts = float(it.get("ts") or 0)
+            if not exe or len(rect) != 4 or now - ts > _POS_TTL:
+                continue
+            key = (exe, it.get("cls") or "")
+            old = _POS.get(key)
+            if old and old.get("ts", 0) >= ts:      # 内存里的更新，别被旧文件盖掉
+                continue
+            _POS[key] = {"exe": exe, "cls": it.get("cls") or "",
+                         "rect": [int(v) for v in rect], "hwnd": 0, "ts": ts,
+                         "shown": (old or {}).get("shown")}
+        log("位置记忆：载入 %d 个窗口" % len(_POS))
+    except Exception:
+        import traceback
+        log("位置记忆读取失败：" + traceback.format_exc()[-200:])
+
+
+def _pos_save():
+    try:
+        items = [{"exe": r["exe"], "cls": r["cls"], "rect": r["rect"], "ts": r["ts"]}
+                 for r in _POS.values()]
+        with open(_pos_path(), "w", encoding="utf-8") as f:
+            json.dump({"items": items}, f, ensure_ascii=False, indent=2)
+        try:
+            _POS_STATE["mtime"] = os.path.getmtime(_pos_path())
+        except OSError:
+            pass
+    except Exception:
+        import traceback
+        log("位置记忆写入失败：" + traceback.format_exc()[-200:])
+
+
+def _pos_remember(hits):
+    """apply_profile 摆完后调：把每个摆到的窗口的最终外框记下来。"""
+    now = time.time()
+    changed = False
+    for h in hits:
+        if not h:
+            continue
+        exe = (h.get("exe") or "").lower()
+        rc = _rect4(h["hwnd"]) if exe else None
+        if not exe or not rc:
+            continue
+        cls = h.get("cls") or ""
+        _POS[(exe, cls)] = {"exe": exe, "cls": cls, "rect": list(rc),
+                            "hwnd": int(h["hwnd"]), "ts": now, "shown": True,
+                            "arm_until": 0.0, "last_force": 0.0}
+        changed = True
+    _POS_STATE["suppress_until"] = now + 1.2    # 摆位收尾期间别自己跟自己抢
+    if changed:
+        _pos_save()
+
+
+def _pos_find(exe_l, cls):
+    """按 exe + 类名找该程序当前可见的顶层主窗口（重开后 hwnd 会变）。"""
+    found = []
+
+    def _cb(hwnd, lp):
+        if cls and _cls_of(hwnd) != cls:
+            return True
+        pid = wt.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if _exe_of(pid.value).lower() != exe_l:
+            return True
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        rc = _rect4(hwnd)
+        if not rc or rc[2] - rc[0] < 160 or rc[3] - rc[1] < 120:
+            return True
+        found.append(hwnd)
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    return found[0] if found else 0
+
+
+def _pos_alive(hwnd, exe_l, cls):
+    """记住的 hwnd 还是"那个窗口"吗（句柄可能已被系统回收给别人）。"""
+    if not hwnd or not user32.IsWindow(hwnd):
+        return False
+    if cls and _cls_of(hwnd) != cls:
+        return False
+    pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return _exe_of(pid.value).lower() == exe_l
+
+
+def _pos_tick():
+    """常驻循环每轮调用：窗口重新出现后被程序居中了，就摆回记忆位置。"""
+    if not _POS:
+        return
+    now = time.time()
+    for key, rec in list(_POS.items()):
+        exe_l, cls = key
+        hwnd = rec.get("hwnd") or 0
+        if not _pos_alive(hwnd, exe_l, cls):
+            hwnd = _pos_find(exe_l, cls)
+            rec["hwnd"] = hwnd or 0
+        if not hwnd:
+            rec["shown"] = False
+            continue
+        vis = bool(user32.IsWindowVisible(hwnd)) and not user32.IsIconic(hwnd)
+        was = rec.get("shown")
+        rec["shown"] = vis
+        if not vis:
+            continue
+        if was is False:                    # 从隐藏/最小化回来了 → 进入纠偏期
+            rec["arm_until"] = now + _POS_ARM
+            rec["last_force"] = 0.0
+            log("位置记忆：%s 重新出现，盯住 %.0f 秒" % (rec["exe"], _POS_ARM))
+        if now > rec.get("arm_until", 0) or now < _POS_STATE["suppress_until"]:
+            continue
+        if user32.IsZoomed(hwnd):           # 最大化的窗口不碰
+            continue
+        cur = _rect4(hwnd)
+        if not cur:
+            continue
+        tgt = rec["rect"]
+        if max(abs(cur[i] - tgt[i]) for i in range(4)) <= _POS_TOL:
+            continue
+        if now - rec.get("last_force", 0.0) < 0.15:   # 程序可能连着重排两次，别刷日志
+            continue
+        rec["last_force"] = now
+        user32.SetWindowPos(hwnd, 0, tgt[0], tgt[1], tgt[2] - tgt[0], tgt[3] - tgt[1],
+                            SWP_NOZORDER | SWP_NOACTIVATE)
+        log("位置记忆：%s 被挪到 %s，摆回 %s" % (rec["exe"], list(cur), tgt))
 
 
 # ---------- 常驻热键 ----------
@@ -1307,6 +1491,11 @@ def hotkey_loop(profiles, cfg=None):
     """
     global _tray_proc
     _TRAY["profiles"] = profiles
+    cfg = cfg or {}
+    guard_on = bool(cfg.get("restore_positions", True))
+    if guard_on:
+        _pos_load(force=True)
+        log("位置记忆已启用，当前记住 %d 个窗口" % len(_POS))
     log("常驻开始（托盘 + 独占热键），方案数=%d" % len(profiles))
     cls = "LatticeTrayV1"
     hwnd = None
@@ -1423,6 +1612,13 @@ def hotkey_loop(profiles, cfg=None):
                         latched.clear()
                 else:
                     latched.clear()
+
+            if guard_on:
+                # 别的实例摆位会写 lattice.positions.json，每秒看一眼有没有更新
+                if time.time() >= _POS_STATE["next_stat"]:
+                    _POS_STATE["next_stat"] = time.time() + 1.0
+                    _pos_load()
+                _pos_tick()
 
             if time.time() - beat > 300:
                 beat = time.time()

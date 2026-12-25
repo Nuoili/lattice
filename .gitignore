@@ -20,3 +20,6 @@ lattice.log
 
 # ---- 项目记忆（WorkBuddy 本地状态，不入公开仓库） ----
 /.workbuddy/
+
+# ---- 运行时生成：位置记忆 ----
+/lattice.positions.json
